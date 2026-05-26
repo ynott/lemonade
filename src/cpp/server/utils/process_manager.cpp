@@ -727,9 +727,22 @@ bool ProcessManager::is_running(ProcessHandle handle) {
         return false;
     }
 
-    int status;
-    pid_t result = waitpid(handle.pid, &status, WNOHANG);
-    return result == 0;  // 0 means still running
+#ifdef WNOWAIT
+    // Observe child state without reaping it. Reaping in a cheap liveness check
+    // loses the exit status for later lifecycle/error reporting and makes status
+    // endpoints mutate process state. waitid(..., WNOWAIT) reports exited
+    // children while leaving them waitable for get_exit_code()/wait_for_exit().
+    siginfo_t info;
+    std::memset(&info, 0, sizeof(info));
+    if (waitid(P_PID, static_cast<id_t>(handle.pid), &info, WEXITED | WNOHANG | WNOWAIT) == 0) {
+        return info.si_pid == 0;
+    }
+#endif
+
+    // Fallback for platforms without WNOWAIT: kill(pid, 0) does not signal the
+    // process and does not reap. It cannot distinguish a zombie from a running
+    // child, but it is still safer than waitpid(WNOHANG) for read-only checks.
+    return kill(handle.pid, 0) == 0 || errno == EPERM;
 #endif
 }
 
@@ -1178,6 +1191,18 @@ void ProcessManager::kill_process(ProcessHandle handle) {
         kill(handle.pid, SIGKILL);
         int status;
         waitpid(handle.pid, &status, 0);
+    }
+#endif
+}
+
+void ProcessManager::terminate_process(ProcessHandle handle) {
+#ifdef _WIN32
+    if (handle.handle) {
+        TerminateProcess(handle.handle, 1);
+    }
+#else
+    if (handle.pid > 0) {
+        kill(handle.pid, SIGKILL);
     }
 #endif
 }

@@ -10,7 +10,8 @@ void StreamingProxy::forward_sse_stream(
     const std::string& request_body,
     httplib::DataSink& sink,
     std::function<void(const TelemetryData&)> on_complete,
-    long timeout_seconds) {
+    long timeout_seconds,
+    std::function<void()> on_chunk) {
 
     std::string telemetry_buffer;
     bool stream_error = false;
@@ -20,7 +21,11 @@ void StreamingProxy::forward_sse_stream(
     auto result = utils::HttpClient::post_stream(
         backend_url,
         request_body,
-        [&sink, &telemetry_buffer, &has_done_marker](const char* data, size_t length) {
+        [&sink, &telemetry_buffer, &has_done_marker, &on_chunk](const char* data, size_t length) {
+            if (on_chunk) {
+                on_chunk();
+            }
+
             // Buffer for telemetry parsing
             telemetry_buffer.append(data, length);
 
@@ -76,7 +81,8 @@ void StreamingProxy::forward_byte_stream(
     const std::string& backend_url,
     const std::string& request_body,
     httplib::DataSink& sink,
-    long timeout_seconds) {
+    long timeout_seconds,
+    std::function<void()> on_chunk) {
 
     bool stream_error = false;
 
@@ -84,7 +90,11 @@ void StreamingProxy::forward_byte_stream(
     auto result = utils::HttpClient::post_stream(
         backend_url,
         request_body,
-        [&sink](const char* data, size_t length) {
+        [&sink, &on_chunk](const char* data, size_t length) {
+            if (on_chunk) {
+                on_chunk();
+            }
+
             // Forward chunk to client immediately
             if (!sink.write(data, length)) {
                 return false; // Client disconnected
