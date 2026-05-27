@@ -679,13 +679,45 @@ void ProcessManager::stop_process(ProcessHandle handle) {
     }
 #else
     if (handle.pid > 0) {
-        kill(handle.pid, SIGTERM);
+#ifdef WNOWAIT
+        // If the child has already exited, reap it without sending a signal.
+        // If it is no longer our child, do not signal the PID; it may have been
+        // reaped already and the numeric PID could be stale or reused.
+        siginfo_t info;
+        std::memset(&info, 0, sizeof(info));
+        if (waitid(P_PID, static_cast<id_t>(handle.pid), &info, WEXITED | WNOHANG | WNOWAIT) == 0) {
+            if (info.si_pid != 0) {
+                reap_process(handle);
+                LOG(INFO, "ProcessManager") << "Process already exited; reaped PID "
+                                             << handle.pid << std::endl;
+                LOG(INFO, "ProcessManager") << "Process terminated, waiting for GPU driver cleanup..." << std::endl;
+                std::this_thread::sleep_for(std::chrono::seconds(2));
+                return;
+            }
+        } else if (errno == ECHILD) {
+            LOG(WARNING, "ProcessManager") << "Process PID " << handle.pid
+                                           << " is no longer an owned child; skipping termination"
+                                           << std::endl;
+            return;
+        }
+#endif
+
+        if (kill(handle.pid, SIGTERM) != 0 && errno == ESRCH) {
+            LOG(INFO, "ProcessManager") << "Process PID " << handle.pid
+                                        << " was already gone before SIGTERM" << std::endl;
+            return;
+        }
 
         // Wait for process to exit
-        int status;
+        int status = 0;
         bool exited_gracefully = false;
         for (int i = 0; i < 50; i++) {  // Try for 5 seconds
-            if (waitpid(handle.pid, &status, WNOHANG) > 0) {
+            pid_t result = waitpid(handle.pid, &status, WNOHANG);
+            if (result > 0) {
+                exited_gracefully = true;
+                break;
+            }
+            if (result < 0 && errno == ECHILD) {
                 exited_gracefully = true;
                 break;
             }
@@ -693,10 +725,12 @@ void ProcessManager::stop_process(ProcessHandle handle) {
         }
 
         if (!exited_gracefully) {
-            // If still alive, force kill
+            // If still alive, force kill. Avoid signaling if the process vanished
+            // after the wait loop.
             LOG(WARNING, "ProcessManager") << "Process did not respond to SIGTERM, using SIGKILL" << std::endl;
-            kill(handle.pid, SIGKILL);
-            waitpid(handle.pid, &status, 0);
+            if (kill(handle.pid, SIGKILL) == 0 || errno != ESRCH) {
+                waitpid(handle.pid, &status, 0);
+            }
         }
 
         // CRITICAL FIX: GPU drivers need time to release Vulkan/ROCm contexts
@@ -716,6 +750,17 @@ bool ProcessManager::is_running(ProcessHandle handle) {
         return false;
     }
 
+    // A Windows process object becomes signaled when the process exits. This is
+    // the closest equivalent to a cheap child-exit check on POSIX and avoids
+    // relying only on STILL_ACTIVE from GetExitCodeProcess.
+    DWORD wait_result = WaitForSingleObject(handle.handle, 0);
+    if (wait_result == WAIT_OBJECT_0) {
+        return false;
+    }
+    if (wait_result == WAIT_TIMEOUT) {
+        return true;
+    }
+
     DWORD exit_code;
     if (!GetExitCodeProcess(handle.handle, &exit_code)) {
         return false;
@@ -731,11 +776,17 @@ bool ProcessManager::is_running(ProcessHandle handle) {
     // Observe child state without reaping it. Reaping in a cheap liveness check
     // loses the exit status for later lifecycle/error reporting and makes status
     // endpoints mutate process state. waitid(..., WNOWAIT) reports exited
-    // children while leaving them waitable for get_exit_code()/wait_for_exit().
+    // children while leaving them waitable for explicit lifecycle cleanup.
     siginfo_t info;
     std::memset(&info, 0, sizeof(info));
     if (waitid(P_PID, static_cast<id_t>(handle.pid), &info, WEXITED | WNOHANG | WNOWAIT) == 0) {
         return info.si_pid == 0;
+    }
+    if (errno == ECHILD) {
+        // The PID is no longer an owned child. Treat it as not running instead
+        // of falling back to kill(pid, 0), which could report true for a reused
+        // PID and make a stale backend look alive.
+        return false;
     }
 #endif
 
@@ -818,6 +869,48 @@ int ProcessManager::wait_for_exit(ProcessHandle handle, int timeout_seconds) {
     }
 
     return -1;  // Timeout
+#endif
+}
+
+int ProcessManager::reap_process(ProcessHandle handle) {
+#ifdef _WIN32
+    if (!handle.handle) {
+        return -1;
+    }
+
+    // Do not close an active process handle here. The caller still owns the
+    // lifecycle for running children, and closing the only handle would make
+    // later termination/reaping impossible.
+    DWORD wait_result = WaitForSingleObject(handle.handle, 0);
+    if (wait_result != WAIT_OBJECT_0) {
+        return -1;
+    }
+
+    DWORD exit_code = STILL_ACTIVE;
+    if (!GetExitCodeProcess(handle.handle, &exit_code)) {
+        CloseHandle(handle.handle);
+        return -1;
+    }
+
+    CloseHandle(handle.handle);
+    return exit_code == STILL_ACTIVE ? -1 : static_cast<int>(exit_code);
+#else
+    if (handle.pid <= 0) {
+        return -1;
+    }
+
+    int status = 0;
+    pid_t result = waitpid(handle.pid, &status, WNOHANG);
+    if (result <= 0) {
+        return -1;
+    }
+    if (WIFEXITED(status)) {
+        return WEXITSTATUS(status);
+    }
+    if (WIFSIGNALED(status)) {
+        return 128 + WTERMSIG(status);
+    }
+    return -1;
 #endif
 }
 
