@@ -765,10 +765,22 @@ window.api = {
                 return;
             }
 
-            // Verify the resolved path is confined under the base directory
-            auto candidate_str = candidate.string();
-            auto base_str = base.string();
-            if (candidate_str.rfind(base_str + "/", 0) != 0 && candidate_str != base_str) {
+            // Verify the resolved path is confined under the base directory.
+            // Use std::filesystem::relative (not string prefix) so it works
+            // correctly on Windows where path separators differ.
+            auto relative = fs::relative(candidate, base, ec);
+            if (ec || relative.empty() || relative.is_absolute()) {
+                // empty = candidate == base (directory, not a file)
+                // is_absolute = somehow escaped (shouldn't happen after canonicalization)
+                res.status = 403;
+                res.set_content("Forbidden", "text/plain");
+                return;
+            }
+            // Belt-and-suspenders: reject if ".." somehow appears in the
+            // relative path (weakly_canonical should have resolved it, but
+            // this catches edge cases on exotic filesystems).
+            auto rel_str = relative.string();
+            if (rel_str.find("..") != std::string::npos) {
                 res.status = 403;
                 res.set_content("Forbidden", "text/plain");
                 return;
